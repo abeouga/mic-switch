@@ -40,8 +40,6 @@ pub enum Flow {
 }
 
 impl Flow {
-    pub const ALL: [Flow; 2] = [Flow::Input, Flow::Output];
-
     fn data_flow(self) -> EDataFlow {
         match self {
             Flow::Input => eCapture,
@@ -63,7 +61,7 @@ pub fn com_init() {
     }
 }
 
-fn enumerator() -> Result<IMMDeviceEnumerator> {
+pub(crate) fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
@@ -127,7 +125,7 @@ pub fn set_default(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn endpoint_volume(id: &str) -> Result<IAudioEndpointVolume> {
+pub(crate) fn endpoint_volume(id: &str) -> Result<IAudioEndpointVolume> {
     let id = wide(id);
     unsafe { enumerator()?.GetDevice(PCWSTR(id.as_ptr()))?.Activate(CLSCTX_ALL, None) }
 }

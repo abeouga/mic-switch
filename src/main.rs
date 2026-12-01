@@ -1,16 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod audio_events;
 mod config;
 
 use std::{
     collections::HashSet,
     sync::{
         atomic::{AtomicU8, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
         Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -23,7 +25,10 @@ use tauri::{
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use audio::Flow;
+use audio_events::{AudioEvent, AudioEvents};
 use config::Config;
+
+const EVENT_BATCH_WINDOW: Duration = Duration::from_millis(100);
 
 struct AppState {
     config: Mutex<Config>,
@@ -220,37 +225,64 @@ fn refresh_tray(app: &AppHandle) {
 fn spawn_watcher(app: AppHandle) {
     thread::spawn(move || {
         audio::com_init();
-        let mut known: Option<HashSet<String>> = None;
-        let mut last_defaults = Vec::new();
-        loop {
-            if let (Ok(inputs), Ok(outputs)) = (audio::list(Flow::Input), audio::list(Flow::Output)) {
-                let ids: HashSet<String> = inputs.iter().chain(&outputs).map(|d| d.id.clone()).collect();
-                if let Some(previous) = &known {
-                    let config = app.state::<AppState>().config.lock().unwrap().clone();
-                    if config.auto_switch {
-                        for devices in [&inputs, &outputs] {
-                            let arrived = devices
-                                .iter()
-                                .find(|d| !previous.contains(&d.id) && config.starred.contains(&d.name));
-                            if let Some(device) = arrived {
-                                let _ = audio::set_default(&device.id);
-                            }
-                        }
-                    }
+        let (sender, receiver) = mpsc::channel();
+        let Ok(mut events) = AudioEvents::subscribe(sender) else { return };
+        let mut known = handle_device_change(&app, &mut events, None);
+        while let Some(devices_changed) = next_batch(&receiver) {
+            if devices_changed {
+                if let Some(ids) = handle_device_change(&app, &mut events, known.as_ref()) {
+                    known = Some(ids);
                 }
-                let defaults: Vec<Option<String>> = Flow::ALL.into_iter().map(audio::default_id).collect();
-                if known.as_ref() != Some(&ids) || defaults != last_defaults {
-                    let inputs = audio::list(Flow::Input).unwrap_or(inputs);
-                    let outputs = audio::list(Flow::Output).unwrap_or(outputs);
-                    update_tray(&app, &inputs, &outputs);
-                    let _ = app.emit("devices-changed", ());
-                }
-                known = Some(ids);
-                last_defaults = defaults;
+            } else {
+                let _ = app.emit("volume-changed", ());
             }
-            thread::sleep(Duration::from_millis(1500));
         }
     });
+}
+
+fn next_batch(receiver: &Receiver<AudioEvent>) -> Option<bool> {
+    let mut devices_changed = receiver.recv().ok()? == AudioEvent::Devices;
+    let deadline = Instant::now() + EVENT_BATCH_WINDOW;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match receiver.recv_timeout(remaining) {
+            Ok(event) => devices_changed |= event == AudioEvent::Devices,
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    Some(devices_changed)
+}
+
+fn handle_device_change(
+    app: &AppHandle,
+    events: &mut AudioEvents,
+    previous: Option<&HashSet<String>>,
+) -> Option<HashSet<String>> {
+    let (Ok(inputs), Ok(outputs)) = (audio::list(Flow::Input), audio::list(Flow::Output)) else {
+        return None;
+    };
+    if let Some(previous) = previous {
+        switch_to_arrived_starred(app, previous, [&inputs, &outputs]);
+    }
+    events.watch_volumes(inputs.iter().chain(&outputs).map(|d| d.id.as_str()));
+    update_tray(app, &inputs, &outputs);
+    let _ = app.emit("devices-changed", ());
+    Some(inputs.iter().chain(&outputs).map(|d| d.id.clone()).collect())
+}
+
+fn switch_to_arrived_starred(app: &AppHandle, previous: &HashSet<String>, flows: [&Vec<audio::Device>; 2]) {
+    let config = app.state::<AppState>().config.lock().unwrap().clone();
+    if !config.auto_switch {
+        return;
+    }
+    for devices in flows {
+        let arrived = devices
+            .iter()
+            .find(|d| !previous.contains(&d.id) && config.starred.contains(&d.name));
+        if let Some(device) = arrived {
+            let _ = audio::set_default(&device.id);
+        }
+    }
 }
 
 fn main() {
