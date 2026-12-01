@@ -239,6 +239,7 @@ $('#closeBtn').addEventListener('click', () => appWindow.hide());
 document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 listen('devices-changed', refresh);
+listen('volume-changed', refresh);
 window.addEventListener('focus', refresh);
 $('#tabs').dataset.tab = tab;
 playEnter();
